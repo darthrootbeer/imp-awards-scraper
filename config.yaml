@@ -265,6 +265,11 @@ digest:
   # On the last day, a poster with only a small size is sent anyway.
   retry_days: 7
 
+  # Skip posters for movies released before the current year (reissue
+  # posters for older films). Uses TMDb's release date, or the site's year
+  # folder when TMDb has none. Movies with no date at all are kept.
+  skip_older_releases: true
+
 # ============================================================
 # Automation Schedule
 # ============================================================

@@ -383,11 +383,12 @@ Used for future filtering/browsing features—no manual edits required.
 
 1. **State Tracking** – `digest_state.json` records poster URLs that were emailed, skipped on purpose (blocked genre), or are waiting to be retried.
 2. **Crawl Latest Pages** – The crawler reads every page up to the `--digest-pages` limit (default 5) and skips posters it has already handled. It does not stop at the first known poster, because the site sometimes re-lists older posters near the top.
-3. **Retry** – A poster with no large size yet, or one that hit a network error, is retried every run for `retry_days` (default 7). On the last try it is sent at the best size available, marked as small.
-4. **Download & Reuse** – Posters are downloaded or reused from disk using the same resolution and genre rules as standard downloads.
-5. **Digest Email** – `email_sender.py` measures each real thumbnail and splits the digest into as many emails as needed to stay under `max_size_mb` (default 20, never above 22, since Gmail rejects messages over 25 MB). Each poster shows its real title, poster number, release date, genres and links.
-6. **State Update** – Only posters actually emailed are recorded as sent. If one email fails, the others still go out and the unsent posters are picked up on the next run.
-7. **Schedule** – Gojira starts the GitHub workflow at 8:00 AM Eastern. A late-morning GitHub schedule is a backup that exits at once if the digest already ran that day.
+3. **Skip Older Films** – Posters for movies released before the current year are skipped (`skip_older_releases` in `config.yaml`), so reissue posters for old films stay out of the email.
+4. **Retry** – A poster with no large size yet, or one that hit a network error, is retried every run for `retry_days` (default 7). On the last try it is sent at the best size available, marked as small.
+5. **Download & Reuse** – Posters are downloaded or reused from disk using the same resolution and genre rules as standard downloads.
+6. **Digest Email** – `email_sender.py` measures each real thumbnail and splits the digest into as many emails as needed to stay under `max_size_mb` (default 20, never above 22, since Gmail rejects messages over 25 MB). Each movie gets one card with its new posters side by side, a plain-language release date ("Out in 4 days"), genres, a "First poster" tag and links. The email supports dark mode in Apple Mail.
+7. **State Update** – Only posters actually emailed are recorded as sent. If one email fails, the others still go out and the unsent posters are picked up on the next run.
+8. **Schedule** – Gojira starts the GitHub workflow at 8:00 AM Eastern. A late-morning GitHub schedule is a backup that exits at once if the digest already ran that day.
 
 ## Resolution Priority (Configurable)
 
