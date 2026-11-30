@@ -189,6 +189,8 @@ class PosterDownloader:
             print(f"  Resolution settings: {', '.join(enabled)} enabled")
         
         self.metadata_store = MovieMetadataStore()
+        self.last_skip_reason = None
+        self.last_poster_info = None
     
     def check_genre_blocklist(self, genres):
         """
@@ -283,6 +285,7 @@ class PosterDownloader:
         seen_links = set()
         stop_ids = set(stop_after_ids or [])
         found_known = False
+        known_skipped = 0
         pages_fetched = 0
         
         for page_num in range(1, num_pages + 1):
@@ -309,21 +312,20 @@ class PosterDownloader:
                             full_url = f"{self.base_url}/{clean_href}"
                             if full_url in seen_links:
                                 continue
+                            seen_links.add(full_url)
+                            # Skip posters already handled, but keep reading.
+                            # The site re-lists older posters near the top,
+                            # so stopping at the first known poster used to
+                            # drop every new poster listed below it.
                             if stop_ids and full_url in stop_ids:
                                 found_known = True
-                                break
+                                known_skipped += 1
+                                continue
                             poster_links.append(full_url)
-                            seen_links.add(full_url)
-                    if found_known:
-                        break
                 
-                print(f"  ✓ Found {len(poster_links)} posters on this page")
+                print(f"  ✓ Found {len(poster_links)} new posters on this page")
                 all_poster_links.extend(poster_links)
                 pages_fetched += 1
-                
-                if found_known:
-                    print("  ✓ Encountered previously processed poster. Stopping crawl.")
-                    break
                 
                 # If we need more pages, find the "older" link
                 if page_num < num_pages:
@@ -339,15 +341,19 @@ class PosterDownloader:
                 print(f"  ✗ Error fetching page {page_num}: {e}")
                 break
         
-        if found_known:
-            print(f"\n✓ Total: {len(all_poster_links)} new posters before reaching known digest boundary (pages fetched: {pages_fetched})")
-        else:
-            print(f"\n✓ Total: {len(all_poster_links)} posters across {pages_fetched} page(s)")
+        print(
+            f"\n✓ Total: {len(all_poster_links)} new posters across {pages_fetched} page(s)"
+            f" ({known_skipped} already handled)"
+        )
+        if pages_fetched and not found_known and stop_ids:
+            print("  ⚠️  No already-handled posters in the window. Posters older than the")
+            print("     window may have been missed; raise --digest-pages for one run.")
         
         details = {
             'pages_fetched': pages_fetched,
             'found_known': found_known,
-            'stop_reason': 'known_id' if found_known else 'max_pages'
+            'known_skipped': known_skipped,
+            'stop_reason': 'max_pages'
         }
         
         if return_details:
@@ -499,13 +505,21 @@ class PosterDownloader:
         if title_tag:
             title_text = title_tag.text
             # Extract movie name and poster number
-            match = re.search(r'(.+?) Movie Poster \(#(\d+) of \d+\)', title_text)
+            match = re.search(r'(.+?) Movie Poster \(#(\d+) of (\d+)\)', title_text)
             if match:
                 movie_name = match.group(1).strip()
                 poster_number = match.group(2)
+                poster_total = match.group(3)
             else:
-                movie_name = "Unknown"
+                # Movies with only one poster have no "(#1 of N)" part
+                single = re.search(r'(.+?) Movie Poster', title_text)
+                movie_name = single.group(1).strip() if single else "Unknown"
                 poster_number = "1"
+                poster_total = "1" if single else None
+        else:
+            movie_name = "Unknown"
+            poster_number = "1"
+            poster_total = None
         
         # Extract year from breadcrumb or URL
         year_match = re.search(r'/(\d{4})/', url)
@@ -524,6 +538,7 @@ class PosterDownloader:
             'movie_name': movie_name,
             'year': year,
             'poster_number': poster_number,
+            'poster_total': poster_total,
             'base_name': base_name,
             'movie_slug': None,
             'xxxlg': None,
@@ -570,6 +585,14 @@ class PosterDownloader:
                             'link': href,
                             'dimensions': dimensions
                         }
+        
+        # The standard image shown on the page itself. Some older posters
+        # have no other sizes at all, so this is the last-resort fallback.
+        if base_name and soup.find('img', src=f'posters/{base_name}.jpg'):
+            result['standard'] = {
+                'link': f'{base_name}.html',
+                'dimensions': 'standard size'
+            }
         
         return result
 
@@ -752,7 +775,7 @@ class PosterDownloader:
         print(f"✓ Saved to: {save_path} ({file_size:,} bytes)")
         return True, False
 
-    def process_poster_page(self, url, output_dir="downloads", prompt_confirm=True, required_genres=None, skip_existing=True):
+    def process_poster_page(self, url, output_dir="downloads", prompt_confirm=True, required_genres=None, skip_existing=True, allow_small_fallback=False):
         """
         Process a single poster page: parse, identify best resolution, and download.
         
@@ -762,10 +785,18 @@ class PosterDownloader:
             prompt_confirm: Whether to ask for confirmation before downloading (default: True)
             required_genres: List of required genres (AND logic) or None to skip filter
             skip_existing: Whether to skip already downloaded files (default: True)
+            allow_small_fallback: Use the LG size even if disabled in config,
+                when nothing larger exists (used on a poster's last retry)
         
         Returns:
             tuple: (success: bool, already_existed: bool, save_path: Optional[str])
+        
+        After the call, self.last_skip_reason says why a poster was skipped
+        ('blocked', 'no_large_size', 'cancelled', 'download_failed') or is None,
+        and self.last_poster_info holds title and details for the email.
         """
+        self.last_skip_reason = None
+        self.last_poster_info = None
         # Parse the page
         print(f"\nFetching poster page: {url}")
         response = self.session.get(url, timeout=self.timeout)
@@ -800,12 +831,14 @@ class PosterDownloader:
                 if not matches:
                     print(f"✗ FILTERED: Movie missing required genre(s): {', '.join(missing)}")
                     print(f"  Required: {', '.join(required_genres)}")
+                    self.last_skip_reason = 'blocked'
                     return False, False, None
             
             is_blocked, blocked_genres = self.check_genre_blocklist(genres)
             if is_blocked:
                 print(f"✗ BLOCKED: Movie contains blocked genre(s): {', '.join(blocked_genres)}")
                 print(f"  Edit {CONFIG_FILE} to change genre settings")
+                self.last_skip_reason = 'blocked'
                 return False, False, None
         
         # Parse poster info
@@ -839,9 +872,18 @@ class PosterDownloader:
                 else:
                     print(f"  {res_name} available but disabled in {CONFIG_FILE}")
         
+        if (not selected_size or not selected_info) and allow_small_fallback:
+            for fallback_key in ('lg', 'standard'):
+                if info.get(fallback_key):
+                    selected_size = fallback_key
+                    selected_info = info[fallback_key]
+                    print(f"✓ Last retry: sending the smaller {fallback_key} image: {selected_info['dimensions']}")
+                    break
+        
         if not selected_size or not selected_info:
             print(f"✗ No enabled resolutions found - SKIPPING")
             print(f"  Edit {CONFIG_FILE} to enable resolutions")
+            self.last_skip_reason = 'no_large_size'
             return False, False, None
         
         if prompt_confirm:
@@ -849,6 +891,7 @@ class PosterDownloader:
             response = input("Proceed with download? (yes/no): ").strip().lower()
             if response not in ['yes', 'y']:
                 print("Download cancelled by user")
+                self.last_skip_reason = 'cancelled'
                 return False, False, None
         
         download_url = self.construct_image_url(
@@ -857,7 +900,8 @@ class PosterDownloader:
         )
         
         base_filename = info.get('base_name') or 'poster'
-        filename = f"{info['year']}_{base_filename}_{selected_size.upper()}_{selected_info['dimensions']}.jpg"
+        dims_token = selected_info['dimensions'].replace(' ', '-')
+        filename = f"{info['year']}_{base_filename}_{selected_size.upper()}_{dims_token}.jpg"
         save_path = os.path.join(output_dir, filename)
         
         success, already_existed = self.download_image(download_url, save_path, skip_if_exists=skip_existing)
@@ -893,7 +937,21 @@ class PosterDownloader:
                 poster_info=poster_metadata_payload,
                 source_url=url
             )
+            self.last_poster_info = {
+                'title': movie_metadata_payload['movie_title'],
+                'year': info.get('year'),
+                'release_date': movie_metadata_payload['release_date'],
+                'genres': genres,
+                'poster_number': info.get('poster_number'),
+                'poster_total': info.get('poster_total'),
+                'resolution': selected_size.upper(),
+                'dimensions': selected_info.get('dimensions'),
+                'page_url': url,
+                'image_url': download_url,
+                'small_only': selected_size in ('lg', 'standard'),
+            }
             return success, already_existed, save_path
+        self.last_skip_reason = 'download_failed'
         return success, already_existed, None
 
 
@@ -1124,8 +1182,8 @@ def run_email_digest(
     skip_existing: bool = True
 ):
     """
-    Crawl recent additions until the last emailed poster, download new files,
-    and send an email digest.
+    Crawl recent additions, retry posters that were waiting, download new
+    files, and send the email digest.
     """
     # Check schedule configuration
     should_run, reason = should_run_today()
@@ -1135,6 +1193,7 @@ def run_email_digest(
     
     tracker = DigestTracker()
     known_ids = tracker.get_known_ids()
+    retry_days = int(CONFIG.get('digest', {}).get('retry_days', 7))
     
     poster_urls, crawl_details = downloader.get_recent_posters(
         num_pages=max_pages,
@@ -1142,49 +1201,65 @@ def run_email_digest(
         return_details=True
     )
     
-    if not poster_urls:
-        if crawl_details['found_known']:
-            print("ℹ️  No new posters since the last digest.")
-        else:
-            print("ℹ️  No posters discovered within the requested page window.")
-            print("    Tip: Increase --digest-pages to scan deeper into the archive.")
+    pending_urls = [u for u in tracker.get_pending() if u not in poster_urls]
+    if pending_urls:
+        print(f"\nRetrying {len(pending_urls)} poster(s) skipped on an earlier run")
+    
+    work = [(u, False) for u in poster_urls] + [(u, True) for u in pending_urls]
+    if not work:
+        print("ℹ️  No new posters since the last digest.")
+        tracker.save()
         return
     
-    print(f"\nPreparing digest for {len(poster_urls)} poster(s)")
+    print(f"\nPreparing digest for {len(work)} poster(s)")
     
     downloaded_paths: List[str] = []
     path_to_url: Dict[str, str] = {}
-    skipped_ids: List[str] = []
+    path_to_info: Dict[str, Dict] = {}
+    ignored_ids: List[str] = []
+    retry_ids: List[str] = []
     
-    for i, url in enumerate(poster_urls, 1):
-        print(f"\n[{i}/{len(poster_urls)}] Processing digest poster: {url}")
+    for i, (url, is_retry) in enumerate(work, 1):
+        final_attempt = is_retry and tracker.is_final_attempt(url, retry_days)
+        label = " (last retry)" if final_attempt else " (retry)" if is_retry else ""
+        print(f"\n[{i}/{len(work)}] Processing digest poster{label}: {url}")
         try:
             success, already_existed, save_path = downloader.process_poster_page(
                 url,
                 prompt_confirm=False,
                 required_genres=required_genres,
-                skip_existing=skip_existing
+                skip_existing=skip_existing,
+                allow_small_fallback=final_attempt
             )
-            if success or already_existed:
-                if save_path and save_path not in downloaded_paths:
-                    downloaded_paths.append(save_path)
-                if save_path:
-                    path_to_url[save_path] = url
-            else:
-                skipped_ids.append(url)
         except KeyboardInterrupt:
             print("\n✗ Digest interrupted by user")
             break
         except Exception as exc:
+            # Network or site errors usually clear up; try again next run.
             print(f"✗ Error processing poster for digest: {exc}")
-            skipped_ids.append(url)
+            (ignored_ids if final_attempt else retry_ids).append(url)
             continue
+        
+        if (success or already_existed) and save_path:
+            if save_path not in downloaded_paths:
+                downloaded_paths.append(save_path)
+            path_to_url[save_path] = url
+            if downloader.last_poster_info:
+                path_to_info[save_path] = downloader.last_poster_info
+        elif downloader.last_skip_reason in ('no_large_size', 'download_failed') and not final_attempt:
+            retry_ids.append(url)
+        else:
+            ignored_ids.append(url)
+    
+    if retry_ids:
+        print(f"\nℹ️  {len(retry_ids)} poster(s) will be retried for up to {retry_days} days")
+        tracker.record_pending(retry_ids)
+    if ignored_ids:
+        tracker.record_ignored(ignored_ids)
     
     if not downloaded_paths:
         print("\nℹ️  No posters downloaded or already present for emailing.")
-        if skipped_ids:
-            tracker.record_ignored(skipped_ids)
-            tracker.save()
+        tracker.save()
         return
     
     prefix = subject_prefix.strip()
@@ -1192,21 +1267,18 @@ def run_email_digest(
         print(f"\nUsing email subject prefix: {prefix}")
     
     sender = EmailSender()
-    emails_sent, sent_paths = sender.send_poster_updates(downloaded_paths, subject_prefix=prefix)
+    emails_sent, sent_paths = sender.send_poster_updates(
+        downloaded_paths, subject_prefix=prefix, poster_info=path_to_info
+    )
     
-    if emails_sent > 0:
-        # Only record URLs for posters we actually emailed (avoids advancing boundary on partial failure)
-        urls_to_record = [path_to_url[p] for p in sent_paths if p in path_to_url]
-        if urls_to_record:
-            tracker.record_sent(urls_to_record)
-        if skipped_ids:
-            tracker.record_ignored(skipped_ids)
-        tracker.save()
-    else:
-        print("✗ Email delivery failed; digest state not advanced.")
-        if skipped_ids:
-            tracker.record_ignored(skipped_ids)
-        tracker.save()
+    # Only record posters actually emailed. Anything unsent stays unknown,
+    # so the next run picks it up again (the crawl no longer stops early).
+    urls_to_record = [path_to_url[p] for p in sent_paths if p in path_to_url]
+    if urls_to_record:
+        tracker.record_sent(urls_to_record)
+    if emails_sent == 0:
+        print("✗ Email delivery failed; these posters will be tried again next run.")
+    tracker.save()
 
 
 def process_movie_posters(downloader, movie_identifier, required_genres=None, auto_confirm=False, skip_existing=True):

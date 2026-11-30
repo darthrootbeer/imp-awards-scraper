@@ -182,8 +182,9 @@ resolutions:
 email:
   # Maximum email size in megabytes. If digest has many posters,
   # emails will be split into multiple batches to stay under this limit.
-  # Gmail limit is typically 25MB, so 40MB provides safety margin.
-  max_size_mb: 40
+  # Measured on the encoded message. Gmail rejects anything over 25MB,
+  # and the code never goes above 22MB even if EMAIL_MAX_SIZE_MB is higher.
+  max_size_mb: 20
   
   # Maximum width for thumbnail images embedded in emails (in pixels).
   # Original aspect ratio is maintained. Larger values = better quality
@@ -254,8 +255,15 @@ digest:
   # Older entries are automatically trimmed to keep state file size
   # manageable. Higher values = better duplicate detection over time
   # but larger state file. 500 covers approximately 2-3 months of
-  # daily digests with typical poster volume.
-  history_limit: 500
+  # daily digests with typical poster volume. Must stay well above
+  # default_pages x ~40 posters per page, or old posters age out of
+  # history and get emailed a second time. 5000 covers about a year.
+  history_limit: 5000
+
+  # How many days to keep retrying a poster that was skipped for a reason
+  # that may fix itself (no large size posted yet, a network error).
+  # On the last day, a poster with only a small size is sent anyway.
+  retry_days: 7
 
 # ============================================================
 # Automation Schedule

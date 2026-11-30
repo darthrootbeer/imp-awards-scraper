@@ -5,7 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.0] - 2025-10-13
+## [1.5.0] - 2026-11-30
+
+### Fixed
+
+- Digest no longer misses posters. The crawl used to stop at the first poster already sent, and the site re-lists older posters near the top, so new posters listed below were never emailed. It now reads every page in the window and skips only handled posters.
+- Posters with no large size yet are retried for 7 days instead of being skipped forever.
+- Email size is measured from the real thumbnails and capped below Gmail's 25 MB limit. Big days split into several emails, and one failed email no longer stops the rest.
+
+### Changed
+
+- Emails show the real movie title, poster number out of total, release date, genres and links to the full-size image and poster page.
+- The daily run is started at 8:00 AM Eastern by Gojira. The GitHub schedule is now a backup that skips itself if the digest already ran.
+- History limit raised from 500 to 5000 posters so older posters do not age out and get re-sent.
+
 ## [1.4.0] - 2025-10-19
 
 ### Added

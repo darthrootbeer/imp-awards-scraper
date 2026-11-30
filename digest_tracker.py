@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 import os
 import yaml
-from datetime import datetime
-from typing import Iterable, List, Set
+from datetime import datetime, timedelta
+from typing import Dict, Iterable, List, Set
 
 CONFIG_FILE = 'config.yaml'
 
@@ -23,7 +23,7 @@ def load_config():
             'digest_state': 'digest_state.json'
         },
         'digest': {
-            'history_limit': 500
+            'history_limit': 5000
         }
     }
     
@@ -58,6 +58,10 @@ class DigestTracker:
         self.state = {
             "sent_ids": [],       # type: List[str]
             "ignored_ids": [],    # type: List[str]
+            # Posters skipped for a reason that may fix itself (no large size
+            # yet, a network error). Retried each run until retry_days pass.
+            # Maps poster URL -> ISO timestamp of the first failed attempt.
+            "pending": {},        # type: Dict[str, str]
             "last_run": None
         }
         self._load()
@@ -75,6 +79,7 @@ class DigestTracker:
                         self.state.update({
                             "sent_ids": data.get("sent_ids", []),
                             "ignored_ids": data.get("ignored_ids", []),
+                            "pending": data.get("pending", {}) or {},
                             "last_run": data.get("last_run")
                         })
             except Exception:
@@ -97,8 +102,27 @@ class DigestTracker:
     # --------------------------------------------------------------------- #
 
     def get_known_ids(self) -> Set[str]:
-        """Return IDs that have already been handled (sent or ignored)."""
-        return set(self.state["sent_ids"]) | set(self.state["ignored_ids"])
+        """Return IDs that are already handled (sent, ignored, or waiting to retry)."""
+        return (
+            set(self.state["sent_ids"])
+            | set(self.state["ignored_ids"])
+            | set(self.state["pending"])
+        )
+
+    def get_pending(self) -> Dict[str, str]:
+        """Return poster URLs waiting for a retry, with their first-failure time."""
+        return dict(self.state["pending"])
+
+    def is_final_attempt(self, poster_id: str, retry_days: int) -> bool:
+        """True when a pending poster has been retried for retry_days or longer."""
+        first = self.state["pending"].get(poster_id)
+        if not first:
+            return False
+        try:
+            started = datetime.fromisoformat(first)
+        except ValueError:
+            return True
+        return datetime.utcnow() - started >= timedelta(days=retry_days)
 
     def get_last_sent_ids(self) -> List[str]:
         """Return the ordered list of IDs included in the last successful digest."""
@@ -112,8 +136,17 @@ class DigestTracker:
         """Record poster IDs that were emailed successfully."""
         for poster_id in reversed(list(ids)):
             self._remove_if_present(poster_id)
+            self.state["pending"].pop(poster_id, None)
             self.state["sent_ids"].insert(0, poster_id)
         self._trim_history()
+
+    def record_pending(self, ids: Iterable[str]) -> None:
+        """Mark posters to retry next run, keeping the time of the first failure."""
+        now = datetime.utcnow().isoformat()
+        for poster_id in ids:
+            if poster_id in self.state["sent_ids"]:
+                continue
+            self.state["pending"].setdefault(poster_id, now)
 
     def record_ignored(self, ids: Iterable[str]) -> None:
         """Record poster IDs that were processed but not emailed."""
@@ -121,6 +154,7 @@ class DigestTracker:
             if poster_id in self.state["sent_ids"]:
                 continue
             self._remove_from_list(poster_id, self.state["ignored_ids"])
+            self.state["pending"].pop(poster_id, None)
             self.state["ignored_ids"].insert(0, poster_id)
         self._trim_history()
 

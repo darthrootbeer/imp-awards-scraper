@@ -1,12 +1,25 @@
 name: Daily Poster Email Digest
 
 on:
-  # Run daily at 12:00 PM UTC (8:00 AM Eastern Time)
+  # The main daily run is started at 8:00 AM Eastern by Gojira, a home
+  # server, with `gh workflow run`. GitHub's own scheduler often starts
+  # hours late, so this schedule is only a backup: it runs late morning
+  # and exits at once if today's digest already went out.
   schedule:
-    - cron: '0 12 * * *'
+    - cron: '0 16 * * *'
 
-  # Allow manual triggering from GitHub Actions tab
+  # Started by Gojira each morning, or by hand from the Actions tab
   workflow_dispatch:
+    inputs:
+      pages:
+        description: 'Archive pages to scan (raise for a one-time catch-up)'
+        required: false
+        default: '5'
+
+# Never let two digest runs overlap and send the same posters twice
+concurrency:
+  group: email-digest
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -25,18 +38,45 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           persist-credentials: true
 
+      - name: Skip backup run if today's digest already ran
+        id: gate
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          read -r last_et today_et last < <(python3 - <<'PY'
+          import json
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+          et = ZoneInfo("America/New_York")
+          last = json.load(open("digest_state.json")).get("last_run") or ""
+          last_et = datetime.fromisoformat(last).replace(tzinfo=timezone.utc).astimezone(et).date() if last else "none"
+          print(last_et, datetime.now(et).date(), last or "never")
+          PY
+          )
+          if [ "$last_et" = "$today_et" ]; then
+            echo "Digest already ran today ($last). Backup run not needed."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No digest yet today. Backup run will send it."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Python
+        if: steps.gate.outputs.run == 'true'
         uses: actions/setup-python@v4
         with:
           python-version: '3.11'
           cache: 'pip'
 
       - name: Install dependencies
+        if: steps.gate.outputs.run == 'true'
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Create .env file from secrets
+        if: steps.gate.outputs.run == 'true'
         run: |
           cat << EOF > .env
           TMDB_API_KEY=${{ secrets.TMDB_API_KEY }}
@@ -49,9 +89,10 @@ jobs:
           EMAIL_MAX_SIZE_MB=${{ secrets.EMAIL_MAX_SIZE_MB }}
           EOF
 
-      - name: Run email digest (3 pages max)
+      - name: Run email digest
+        if: steps.gate.outputs.run == 'true'
         run: |
-          python poster_downloader.py --email-digest --digest-pages 3
+          python poster_downloader.py --email-digest --digest-pages "${{ github.event.inputs.pages || '5' }}"
 
       - name: Clean up downloaded images
         run: |
@@ -61,6 +102,7 @@ jobs:
           fi
 
       - name: Commit state files back to repo
+        if: steps.gate.outputs.run == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
