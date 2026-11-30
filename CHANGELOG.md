@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-11-30
+
+### Changed
+
+- The digest email shows one card per movie. A movie's new posters sit side by side, two per row, and stay in the same email when the digest is split.
+- Release dates read in plain words ("Out in 4 days", "Out now", "Out tomorrow"). A movie's first poster gets a "First poster" tag.
+- The email has dark mode colors for Apple Mail and iOS Mail.
+- Posters for movies released before the current year are skipped (`digest.skip_older_releases`), which drops reissue posters for older films.
+
 ## [1.5.0] - 2026-11-30
 
 ### Fixed

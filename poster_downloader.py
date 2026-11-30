@@ -775,7 +775,15 @@ class PosterDownloader:
         print(f"✓ Saved to: {save_path} ({file_size:,} bytes)")
         return True, False
 
-    def process_poster_page(self, url, output_dir="downloads", prompt_confirm=True, required_genres=None, skip_existing=True, allow_small_fallback=False):
+    @staticmethod
+    def release_year(release_date, url):
+        """Year the movie came out: TMDb's date first, else the site's year folder."""
+        if release_date and re.match(r'\d{4}', release_date):
+            return int(release_date[:4])
+        match = re.search(r'impawards\.com/(\d{4})/', url or '')
+        return int(match.group(1)) if match else None
+
+    def process_poster_page(self, url, output_dir="downloads", prompt_confirm=True, required_genres=None, skip_existing=True, allow_small_fallback=False, min_release_year=None):
         """
         Process a single poster page: parse, identify best resolution, and download.
         
@@ -787,12 +795,15 @@ class PosterDownloader:
             skip_existing: Whether to skip already downloaded files (default: True)
             allow_small_fallback: Use the LG size even if disabled in config,
                 when nothing larger exists (used on a poster's last retry)
+            min_release_year: Skip movies released before this year (used by
+                the digest to drop reissue posters for older films)
         
         Returns:
             tuple: (success: bool, already_existed: bool, save_path: Optional[str])
         
         After the call, self.last_skip_reason says why a poster was skipped
-        ('blocked', 'no_large_size', 'cancelled', 'download_failed') or is None,
+        ('blocked', 'old_release', 'no_large_size', 'cancelled', 'download_failed')
+        or is None,
         and self.last_poster_info holds title and details for the email.
         """
         self.last_skip_reason = None
@@ -839,6 +850,13 @@ class PosterDownloader:
                 print(f"✗ BLOCKED: Movie contains blocked genre(s): {', '.join(blocked_genres)}")
                 print(f"  Edit {CONFIG_FILE} to change genre settings")
                 self.last_skip_reason = 'blocked'
+                return False, False, None
+        
+        if min_release_year:
+            release_year = self.release_year(tmdb_metadata.get('release_date'), url)
+            if release_year and release_year < min_release_year:
+                print(f"✗ OLD RELEASE: Movie came out in {release_year}, before {min_release_year} - SKIPPING")
+                self.last_skip_reason = 'old_release'
                 return False, False, None
         
         # Parse poster info
@@ -948,6 +966,7 @@ class PosterDownloader:
                 'dimensions': selected_info.get('dimensions'),
                 'page_url': url,
                 'image_url': download_url,
+                'movie_key': str(movie_key),
                 'small_only': selected_size in ('lg', 'standard'),
             }
             return success, already_existed, save_path
@@ -1194,6 +1213,8 @@ def run_email_digest(
     tracker = DigestTracker()
     known_ids = tracker.get_known_ids()
     retry_days = int(CONFIG.get('digest', {}).get('retry_days', 7))
+    # Drop reissue posters: only movies released this year or later.
+    min_year = datetime.now().year if CONFIG.get('digest', {}).get('skip_older_releases', True) else None
     
     poster_urls, crawl_details = downloader.get_recent_posters(
         num_pages=max_pages,
@@ -1229,7 +1250,8 @@ def run_email_digest(
                 prompt_confirm=False,
                 required_genres=required_genres,
                 skip_existing=skip_existing,
-                allow_small_fallback=final_attempt
+                allow_small_fallback=final_attempt,
+                min_release_year=min_year
             )
         except KeyboardInterrupt:
             print("\n✗ Digest interrupted by user")

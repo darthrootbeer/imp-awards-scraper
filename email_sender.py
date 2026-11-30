@@ -15,7 +15,7 @@ import logging
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from dotenv import load_dotenv
 from PIL import Image
@@ -296,128 +296,273 @@ class EmailSender:
         thumb_len = len(thumb) if thumb else 0
         return int(thumb_len * BASE64_GROWTH) + PER_POSTER_OVERHEAD_BYTES
 
-    def batch_posters_by_size(self, poster_files: List[str]) -> List[List[str]]:
+    # ------------------------------------------------------------------ #
+    # Grouping and batching
+    # ------------------------------------------------------------------ #
+
+    def group_posters(self, poster_files: List[str],
+                      poster_info: Optional[Dict[str, Dict]] = None) -> List[List[str]]:
+        """
+        Group posters by movie, keeping the site's order of first appearance.
+        Within a movie, posters are sorted by their poster number.
+        """
+        poster_info = poster_info or {}
+        groups: Dict[str, List[str]] = {}
+        for poster_file in poster_files:
+            info = poster_info.get(poster_file) or {}
+            fallback = self.extract_poster_metadata(poster_file)
+            key = info.get('movie_key') or (
+                f"{info.get('title') or fallback['movie_name']}|{info.get('year') or fallback['year']}"
+            )
+            groups.setdefault(key, []).append(poster_file)
+
+        def number(poster_file: str) -> int:
+            info = poster_info.get(poster_file) or {}
+            try:
+                return int(info.get('poster_number') or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        return [sorted(files, key=number) for files in groups.values()]
+
+    def batch_posters_by_size(self, poster_files: List[str],
+                              poster_info: Optional[Dict[str, Dict]] = None) -> List[List[str]]:
         """
         Split posters into emails that each stay under the size limit.
 
         Sizes are measured from the real thumbnails that get attached,
         including base64 growth, so a batch never goes over Gmail's cap.
-        A single poster too large on its own still gets its own email.
+        A movie's posters stay in the same email whenever they fit; a movie
+        too big for one email is split across emails.
         """
+        max_size_bytes = int(self.max_size_mb * 1024 * 1024)
+        existing = []
+        for poster_file in poster_files:
+            if os.path.exists(poster_file):
+                existing.append(poster_file)
+            else:
+                logger.warning(f"  Poster file not found, skipping: {poster_file}")
+
         batches: List[List[str]] = []
         current_batch: List[str] = []
         current_size = 0
-        max_size_bytes = int(self.max_size_mb * 1024 * 1024)
 
-        for poster_file in poster_files:
-            if not os.path.exists(poster_file):
-                logger.warning(f"  Poster file not found, skipping: {poster_file}")
-                continue
-
-            size = self.estimate_message_bytes(poster_file)
-            if current_batch and current_size + size > max_size_bytes:
+        for group in self.group_posters(existing, poster_info):
+            sizes = [self.estimate_message_bytes(p) for p in group]
+            group_size = sum(sizes)
+            # Start a new email if the whole movie fits there but not here.
+            if current_batch and current_size + group_size > max_size_bytes and group_size <= max_size_bytes:
                 batches.append(current_batch)
                 current_batch, current_size = [], 0
-            current_batch.append(poster_file)
-            current_size += size
+            for poster_file, size in zip(group, sizes):
+                if current_batch and current_size + size > max_size_bytes:
+                    batches.append(current_batch)
+                    current_batch, current_size = [], 0
+                current_batch.append(poster_file)
+                current_size += size
 
         if current_batch:
             batches.append(current_batch)
 
         return batches
 
+    # ------------------------------------------------------------------ #
+    # HTML
+    # ------------------------------------------------------------------ #
+
+    # Light colors are inline so every mail app shows them. Apple Mail and
+    # iOS Mail read the <style> block and switch to the dark colors.
+    DARK_MODE_CSS = """
+    :root { color-scheme: light dark; supported-color-schemes: light dark; }
+    @media (prefers-color-scheme: dark) {
+      .bg { background-color: #111111 !important; }
+      .card { background-color: #1c1c1e !important; border-color: #2c2c2e !important; }
+      .text { color: #f2f2f7 !important; }
+      .muted { color: #a1a1a6 !important; }
+      .link { color: #64a8ff !important; }
+      .tag { background-color: #3d3200 !important; color: #ffd60a !important; }
+    }
+    """
+
     def create_email_html(self, poster_files: List[str], batch_num: int = 1,
                           total_batches: int = 1,
                           poster_info: Optional[Dict[str, Dict]] = None) -> str:
         """
-        Create the HTML email body with thumbnails and details.
+        Create the HTML email body: one card per movie, with its posters
+        side by side, a plain-language release date and dark mode colors.
 
-        Uses the real title, release date and genres collected while
-        downloading. Falls back to the file name when details are missing.
+        Image Content-IDs are poster0, poster1... in the order of poster_files.
         """
         poster_info = poster_info or {}
         esc = html_lib.escape
-        muted = 'color: #666; margin: 2px 0; font-size: 14px;'
-        html_parts = ['<html><body style="font-family: Arial, sans-serif; max-width: 640px;">']
+        cid_for = {p: f'poster{i}' for i, p in enumerate(poster_files)}
+        groups = self.group_posters(poster_files, poster_info)
+
+        text = 'color: #1c1c1e;'
+        muted = 'color: #6e6e73;'
+        link = 'color: #0a66d8; text-decoration: none;'
 
         heading = 'IMP Awards Daily Update'
         if total_batches > 1:
             heading += f' ({batch_num} of {total_batches})'
-        count = len(poster_files)
-        html_parts.append(f'<h2 style="margin-bottom: 4px;">{heading}</h2>')
-        html_parts.append(
-            f'<p style="{muted}">{datetime.now().strftime("%A, %B %d, %Y")} · '
-            f'{count} poster{"s" if count != 1 else ""}</p>'
-        )
+        n_posters, n_movies = len(poster_files), len(groups)
+        count_line = (f'{n_posters} poster{"s" if n_posters != 1 else ""} · '
+                      f'{n_movies} movie{"s" if n_movies != 1 else ""}')
 
-        # A contents list lets a busy day be skimmed before scrolling.
-        if count > 3:
-            items = []
-            for poster_file in poster_files:
-                info = poster_info.get(poster_file) or {}
-                fallback = self.extract_poster_metadata(poster_file)
-                items.append(f'<li>{esc(str(info.get("title") or fallback["movie_name"]))}</li>')
-            html_parts.append(f'<ul style="{muted} padding-left: 18px;">{"".join(items)}</ul>')
-        html_parts.append('<hr style="border: 0; border-top: 1px solid #ddd; margin: 16px 0;">')
+        parts = [
+            '<!DOCTYPE html><html><head><meta charset="utf-8">',
+            '<meta name="viewport" content="width=device-width, initial-scale=1">',
+            '<meta name="color-scheme" content="light dark">',
+            '<meta name="supported-color-schemes" content="light dark">',
+            f'<style>{self.DARK_MODE_CSS}</style></head>',
+            '<body class="bg" style="margin: 0; padding: 0; background-color: #f2f2f7;">',
+            '<table role="presentation" class="bg" width="100%" cellpadding="0" cellspacing="0" '
+            'style="background-color: #f2f2f7;"><tr><td align="center" style="padding: 16px 10px;">',
+            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+            'style="max-width: 640px; font-family: -apple-system, Helvetica, Arial, sans-serif;">',
+            f'<tr><td style="padding: 4px 6px 14px;">'
+            f'<div class="text" style="{text} font-size: 22px; font-weight: 700;">{heading}</div>'
+            f'<div class="muted" style="{muted} font-size: 14px; margin-top: 2px;">'
+            f'{datetime.now().strftime("%A, %B %-d")} · {count_line}</div>',
+        ]
 
-        for i, poster_file in enumerate(poster_files):
-            info = poster_info.get(poster_file) or {}
-            fallback = self.extract_poster_metadata(poster_file)
-            title = info.get('title') or fallback['movie_name']
-            year = info.get('year') or fallback['year']
-            number = info.get('poster_number')
-            total = info.get('poster_total')
-            if number and total:
-                poster_label = f'Poster {number} of {total}'
-            elif number:
-                poster_label = f'Poster #{number}'
-            else:
-                poster_label = f'Poster {fallback["poster_number"]}'
-            dimensions = info.get('dimensions') or fallback['dimensions']
-            image_url = info.get('image_url') or self.construct_source_url(poster_file)
-            page_url = info.get('page_url')
+        if n_movies > 3:
+            names = []
+            for group in groups:
+                title, _ = self._title_year(group[0], poster_info)
+                extra = f' ({len(group)})' if len(group) > 1 else ''
+                names.append(esc(f'{title}{extra}'))
+            parts.append(f'<div class="muted" style="{muted} font-size: 14px; margin-top: 8px; '
+                         f'line-height: 1.5;">{" · ".join(names)}</div>')
+        parts.append('</td></tr>')
 
-            html_parts.append(f'<h3 style="margin: 0 0 4px;">{esc(str(title))} ({esc(str(year))})</h3>')
-            details = [poster_label]
-            release = self.format_release_date(info.get('release_date'))
-            if release:
-                details.append(f'Out {release}')
-            if info.get('genres'):
-                details.append(', '.join(info['genres']))
-            html_parts.append(f'<p style="{muted}">{esc(" · ".join(details))}</p>')
-            if info.get('small_only'):
-                html_parts.append(f'<p style="{muted}">Only a small size was posted after a week of checking.</p>')
+        for group in groups:
+            parts.append(self._movie_card(group, poster_info, cid_for))
 
-            cid = f'poster{i}'
-            img = (f'<img src="cid:{cid}" style="max-width: 600px; width: 100%; height: auto; '
-                   f'display: block; margin: 10px 0;" alt="{esc(str(title))}">')
-            if image_url:
-                html_parts.append(f'<a href="{esc(image_url)}" target="_blank">{img}</a>')
-            else:
-                html_parts.append(img)
-            links = []
-            if image_url:
-                links.append(f'<a href="{esc(image_url)}">Full size ({esc(str(dimensions))})</a>')
-            if page_url:
-                links.append(f'<a href="{esc(page_url)}">Poster page on IMP Awards</a>')
-            if links:
-                html_parts.append(f'<p style="font-size: 13px; margin: 0;">{" · ".join(links)}</p>')
-            html_parts.append('<hr style="border: 0; border-top: 1px solid #ddd; margin: 20px 0;">')
+        parts.append(f'<tr><td class="muted" style="{muted} font-size: 12px; padding: 10px 6px;">'
+                     f'Sent by the IMP Awards poster digest. Tap a poster for the full-size image.'
+                     f'</td></tr>')
+        parts.append('</table></td></tr></table></body></html>')
+        return '\n'.join(parts)
 
-        html_parts.append('<p style="color: #999; font-size: 12px;">Sent by the IMP Awards poster digest.</p>')
-        html_parts.append('</body></html>')
+    def _title_year(self, poster_file: str, poster_info: Dict[str, Dict]) -> Tuple[str, str]:
+        info = poster_info.get(poster_file) or {}
+        fallback = self.extract_poster_metadata(poster_file)
+        return str(info.get('title') or fallback['movie_name']), str(info.get('year') or fallback['year'])
 
-        return '\n'.join(html_parts)
+    def _movie_card(self, group: List[str], poster_info: Dict[str, Dict],
+                    cid_for: Dict[str, str]) -> str:
+        """One movie: title, tags, date and genres, then its posters."""
+        esc = html_lib.escape
+        first = poster_info.get(group[0]) or {}
+        title, year = self._title_year(group[0], poster_info)
+        text = 'color: #1c1c1e;'
+        muted = 'color: #6e6e73;'
+        link = 'color: #0a66d8; text-decoration: none;'
+        tag_style = ('background-color: #fff4cc; color: #7a5b00; font-size: 12px; font-weight: 600; '
+                     'padding: 2px 8px; border-radius: 10px; display: inline-block; margin: 6px 6px 0 0;')
+
+        tags = []
+        if any(str((poster_info.get(p) or {}).get('poster_number')) == '1' for p in group):
+            tags.append('First poster')
+        if len(group) > 1:
+            tags.append(f'{len(group)} new posters')
+        if any((poster_info.get(p) or {}).get('small_only') for p in group):
+            tags.append('Small size only')
+
+        details = []
+        release = self.describe_release(first.get('release_date'))
+        if release:
+            details.append(release)
+        if first.get('genres'):
+            details.append(', '.join(first['genres']))
+
+        out = [
+            '<tr><td style="padding: 0 0 14px;">',
+            '<table role="presentation" class="card" width="100%" cellpadding="0" cellspacing="0" '
+            'style="background-color: #ffffff; border: 1px solid #e5e5ea; border-radius: 12px;">',
+            '<tr><td style="padding: 14px 14px 6px;">',
+            f'<div class="text" style="{text} font-size: 18px; font-weight: 700;">'
+            f'{esc(title)} <span class="muted" style="{muted} font-weight: 400;">({esc(year)})</span></div>',
+        ]
+        if tags:
+            out.append(''.join(f'<span class="tag" style="{tag_style}">{esc(t)}</span>' for t in tags))
+        if details:
+            out.append(f'<div class="muted" style="{muted} font-size: 14px; margin-top: 6px;">'
+                       f'{esc(" · ".join(details))}</div>')
+        out.append('</td></tr>')
+
+        # Posters: full width when alone, two per row when there are several.
+        per_row = 1 if len(group) == 1 else 2
+        out.append('<tr><td style="padding: 4px 8px 12px;">'
+                   '<table role="presentation" width="100%" cellpadding="0" cellspacing="0">')
+        for row_start in range(0, len(group), per_row):
+            out.append('<tr>')
+            row = group[row_start:row_start + per_row]
+            for poster_file in row:
+                out.append(self._poster_cell(poster_file, poster_info, cid_for, per_row))
+            if len(row) < per_row:
+                out.append(f'<td width="{100 // per_row}%"></td>')
+            out.append('</tr>')
+        out.append('</table></td></tr>')
+
+        page_url = first.get('page_url')
+        if page_url:
+            out.append(f'<tr><td style="padding: 0 14px 14px; font-size: 13px;">'
+                       f'<a class="link" href="{esc(page_url)}" style="{link}">'
+                       f'All posters for this movie on IMP Awards</a></td></tr>')
+        out.append('</table></td></tr>')
+        return '\n'.join(out)
+
+    def _poster_cell(self, poster_file: str, poster_info: Dict[str, Dict],
+                     cid_for: Dict[str, str], per_row: int) -> str:
+        esc = html_lib.escape
+        info = poster_info.get(poster_file) or {}
+        fallback = self.extract_poster_metadata(poster_file)
+        title, _ = self._title_year(poster_file, poster_info)
+        number, total = info.get('poster_number'), info.get('poster_total')
+        label = (f'Poster {number} of {total}' if number and total
+                 else f'Poster #{number}' if number else f'Poster {fallback["poster_number"]}')
+        dimensions = info.get('dimensions') or fallback['dimensions']
+        image_url = info.get('image_url') or self.construct_source_url(poster_file)
+        muted = 'color: #6e6e73;'
+        img = (f'<img src="cid:{cid_for[poster_file]}" width="100%" alt="{esc(title)}, {esc(label)}" '
+               f'style="display: block; width: 100%; height: auto; border-radius: 6px;">')
+        if image_url:
+            img = f'<a href="{esc(image_url)}">{img}</a>'
+        # A movie's only poster needs no "Poster 1 of 1" label.
+        caption = str(dimensions) if str(total) == '1' else f'{label} · {dimensions}'
+        return (f'<td width="{100 // per_row}%" valign="top" style="padding: 6px;">{img}'
+                f'<div class="muted" style="{muted} font-size: 12px; margin-top: 4px;">'
+                f'{esc(caption)}</div></td>')
 
     @staticmethod
-    def format_release_date(value: Optional[str]) -> Optional[str]:
-        """Turn 2027-11-26 into 'Nov 26, 2027'. Returns None if missing."""
+    def describe_release(value: Optional[str], today: Optional[date] = None) -> Optional[str]:
+        """
+        Release date in plain words: 'Out today', 'Out in 3 days · Dec 4',
+        'Out now · since Nov 26', or 'Out Jan 13, 2027' when it is far off.
+        """
         if not value:
             return None
         try:
-            return datetime.strptime(value, '%Y-%m-%d').strftime('%b %d, %Y').replace(' 0', ' ')
+            released = datetime.strptime(value, '%Y-%m-%d').date()
         except ValueError:
-            return value
+            return f'Out {value}'
+        today = today or date.today()
+        days = (released - today).days
+        short = released.strftime('%b %-d')
+        full = released.strftime('%b %-d, %Y')
+        if days == 0:
+            return 'Out today'
+        if days == 1:
+            return 'Out tomorrow'
+        if 1 < days <= 60:
+            return f'Out in {days} days · {short if released.year == today.year else full}'
+        if days > 60:
+            return f'Out {full}'
+        if days >= -60:
+            return f'Out now · since {short if released.year == today.year else full}'
+        return f'Released {full}'
 
     def send_email_batch(self, poster_files: List[str], batch_num: int = 1,
                          total_batches: int = 1, subject_prefix: str = "",
@@ -525,7 +670,7 @@ class EmailSender:
         logger.info(f"New posters to email: {len(unsent_posters)}")
         
         # Batch posters by size
-        batches = self.batch_posters_by_size(unsent_posters)
+        batches = self.batch_posters_by_size(unsent_posters, poster_info)
         total_batches = len(batches)
         
         if total_batches > 1:
