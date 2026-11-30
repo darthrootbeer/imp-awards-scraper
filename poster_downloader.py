@@ -25,6 +25,7 @@ from urllib.parse import urljoin
 from dotenv import load_dotenv
 
 from digest_tracker import DigestTracker
+from genre_fallback import classify_posters, mdblist_genres
 from email_sender import EmailSender
 from schedule_checker import should_run_today
 
@@ -817,6 +818,7 @@ class PosterDownloader:
         # Extract IMDb URL and gather metadata
         imdb_url = self.extract_imdb_url(soup)
         genres: List[str] = []
+        genre_source: Optional[str] = None
         tmdb_metadata: Dict[str, Optional[str]] = {}
         imdb_id: Optional[str] = None
         
@@ -827,10 +829,15 @@ class PosterDownloader:
                 imdb_id = imdb_id_match.group(1)
                 tmdb_metadata = self.fetch_tmdb_metadata(imdb_id)
                 genres = tmdb_metadata.get('genres', []) or []
+                genre_source = 'tmdb' if genres else None
+                if not genres:
+                    # TMDb often lacks brand-new movies; try MDBList next.
+                    genres = mdblist_genres(imdb_id)
+                    genre_source = 'mdblist' if genres else None
                 if genres:
-                    print(f"✓ Genres: {', '.join(genres)}")
+                    print(f"✓ Genres ({genre_source}): {', '.join(genres)}")
                 else:
-                    print("  No genre information found")
+                    print("  No genre information found (TMDb and MDBList)")
             else:
                 print("  Could not extract IMDb ID from URL")
         else:
@@ -960,6 +967,7 @@ class PosterDownloader:
                 'year': info.get('year'),
                 'release_date': movie_metadata_payload['release_date'],
                 'genres': genres,
+                'genre_source': genre_source,
                 'poster_number': info.get('poster_number'),
                 'poster_total': info.get('poster_total'),
                 'resolution': selected_size.upper(),
@@ -1278,6 +1286,35 @@ def run_email_digest(
         tracker.record_pending(retry_ids)
     if ignored_ids:
         tracker.record_ignored(ignored_ids)
+    
+    # Movies no database knows yet: have Claude look at the poster, so
+    # horror is still kept out. Unclear ones go out tagged "Genre unknown".
+    unknown = [p for p in downloaded_paths if not (path_to_info.get(p) or {}).get('genres')]
+    if unknown:
+        print(f"\nChecking {len(unknown)} poster(s) with no known genre by looking at the image")
+        verdicts = classify_posters([
+            {'id': str(i), 'path': p,
+             'title': (path_to_info.get(p) or {}).get('title'),
+             'year': (path_to_info.get(p) or {}).get('year')}
+            for i, p in enumerate(unknown)
+        ])
+        for i, p in enumerate(unknown):
+            info = path_to_info.setdefault(p, {})
+            verdict = verdicts.get(str(i), {})
+            if verdict.get('verdict') == 'horror':
+                print(f"✗ BLOCKED from poster: {info.get('title')} looks like horror")
+                downloaded_paths.remove(p)
+                if path_to_url.get(p):
+                    ignored_ids.append(path_to_url[p])
+            elif verdict.get('verdict') == 'not_horror' and verdict.get('genres'):
+                info['genres'] = verdict['genres']
+                info['genre_source'] = 'poster'
+                print(f"✓ {info.get('title')}: not horror ({', '.join(verdict['genres'])}, from poster)")
+            else:
+                info['genre_unknown'] = True
+                print(f"  {info.get('title')}: genre still unknown, sending with a tag")
+        if ignored_ids:
+            tracker.record_ignored(ignored_ids)
     
     if not downloaded_paths:
         print("\nℹ️  No posters downloaded or already present for emailing.")
