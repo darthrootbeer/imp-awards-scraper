@@ -32,6 +32,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          # Always load the newest master, not the commit the run was queued
+          # on. A queued second run then sees the first run's saved state and
+          # finds nothing new, instead of re-sending the same posters.
+          ref: master
           # Fetch full history so we can commit back
           fetch-depth: 0
           # Use GitHub token for authentication
