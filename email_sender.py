@@ -469,13 +469,18 @@ class EmailSender:
             tags.append(f'{len(group)} new posters')
         if any((poster_info.get(p) or {}).get('small_only') for p in group):
             tags.append('Small size only')
+        if first.get('genre_unknown'):
+            tags.append('Genre unknown')
 
         details = []
         release = self.describe_release(first.get('release_date'))
         if release:
             details.append(release)
         if first.get('genres'):
-            details.append(', '.join(first['genres']))
+            genre_text = ', '.join(first['genres'])
+            if first.get('genre_source') == 'poster':
+                genre_text += ' (guessed from poster)'
+            details.append(genre_text)
 
         out = [
             '<tr><td style="padding: 0 0 14px;">',
