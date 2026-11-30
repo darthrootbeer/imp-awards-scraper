@@ -419,7 +419,7 @@ class EmailSender:
             '<table role="presentation" class="bg" width="100%" cellpadding="0" cellspacing="0" '
             'style="background-color: #f2f2f7;"><tr><td align="center" style="padding: 16px 10px;">',
             '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-            'style="max-width: 640px; font-family: -apple-system, Helvetica, Arial, sans-serif;">',
+            'style="max-width: 640px; table-layout: fixed; font-family: -apple-system, Helvetica, Arial, sans-serif;">',
             f'<tr><td style="padding: 4px 6px 14px;">'
             f'<div class="text" style="{text} font-size: 22px; font-weight: 700;">{heading}</div>'
             f'<div class="muted" style="{muted} font-size: 14px; margin-top: 2px;">'
@@ -495,7 +495,8 @@ class EmailSender:
         # Posters: full width when alone, two per row when there are several.
         per_row = 1 if len(group) == 1 else 2
         out.append('<tr><td style="padding: 4px 8px 12px;">'
-                   '<table role="presentation" width="100%" cellpadding="0" cellspacing="0">')
+                   '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                   'style="table-layout: fixed;">')
         for row_start in range(0, len(group), per_row):
             out.append('<tr>')
             row = group[row_start:row_start + per_row]
@@ -526,8 +527,12 @@ class EmailSender:
         dimensions = info.get('dimensions') or fallback['dimensions']
         image_url = info.get('image_url') or self.construct_source_url(poster_file)
         muted = 'color: #6e6e73;'
-        img = (f'<img src="cid:{cid_for[poster_file]}" width="100%" alt="{esc(title)}, {esc(label)}" '
-               f'style="display: block; width: 100%; height: auto; border-radius: 6px;">')
+        # An exact pixel width plus max-width keeps Apple Mail from drawing
+        # the image wider than its cell and cropping it (seen 2026-11-30).
+        px = 600 if per_row == 1 else 290
+        img = (f'<img src="cid:{cid_for[poster_file]}" width="{px}" alt="{esc(title)}, {esc(label)}" '
+               f'style="display: block; width: 100%; max-width: {px}px; height: auto; '
+               f'border: 0; border-radius: 6px;">')
         if image_url:
             img = f'<a href="{esc(image_url)}">{img}</a>'
         # A movie's only poster needs no "Poster 1 of 1" label.
